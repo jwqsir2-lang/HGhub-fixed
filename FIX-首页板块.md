@@ -74,3 +74,17 @@ GET /api/home/recommends?page={p}&size={s}  → 精选推荐（站方推荐序�
    - 分类总览横滑卡 RowCard 宽度 104→144px，单图变大。
    频道页/搜索页的 Masonry 不受影响。
 3. 站长新规：Release 资产从此保留 APK，不再删除。
+
+## v1.2.9 修复（2026-12-07，站长反馈三个菜单打不开）
+
+站长截图：精选推荐页报 `error sending request for url
+(https://huangguoai.com/api/home/recommends?page=1&size=20) ← client error
+(Connect) ← tcp connect error`。同晚服务端实测：`/api/home/latest` 与
+`/api/home/recommends` 本身仍在，但经常在响应中途断连（remote closed /
+incomplete read），成功率明显低于普通列表；`/api/videos?sort=new` 为最新
+倒序、`/api/videos?sort=hot` 为热度序，均可分页。
+
+修复：板块接口失败时自动备用 `/api/videos` 排序列表——最近上新备用
+`sort=new`、精选推荐备用 `sort=hot`；黄果原创继续扫最近上新并按角标
+过滤，备用列表用 `is_original` 补回 `badge="黄果原创"`。主接口恢复时
+仍优先用站方板块数据，备用只在主接口失败时接管，避免菜单整页打不开。

@@ -396,6 +396,66 @@ fn normalize_home_page(mut data: Value, page: u32, size: u32) -> Value {
     data
 }
 
+/// 首页板块接口偶发断连时，备用走 `/api/videos` 的排序列表。
+/// `/api/videos` 不下发 `badge`，但有 `is_original`；在此补回角标，
+/// 「黄果原创」页按 badge 过滤上新列表的逻辑才能继续工作。
+fn normalize_video_fallback(mut data: Value) -> Value {
+    if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let is_original = obj
+                .get("is_original")
+                .is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true));
+            let badge_empty = obj
+                .get("badge")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if is_original && badge_empty {
+                obj.insert("badge".into(), json!("黄果原创"));
+            }
+            if obj.get("description").is_none() {
+                if let Some(desc) = obj.get("desc").cloned() {
+                    obj.insert("description".into(), desc);
+                }
+            }
+            if obj.get("total_episodes").is_none() {
+                if let Some(count) = obj.get("episode_count").cloned() {
+                    obj.insert("total_episodes".into(), count);
+                }
+            }
+        }
+    }
+    data
+}
+
+async fn home_section_with_fallback(
+    state: &Api,
+    primary_path: &str,
+    fallback_sort: &str,
+    page: u32,
+    size: u32,
+) -> Result<Value, String> {
+    match state.get(primary_path).await {
+        Ok(data) => Ok(normalize_home_page(data, page, size)),
+        Err(primary_err) => {
+            // 站点 /api/home/* 近期经常在响应中途断连（TCP connect / incomplete read），
+            // 而 /api/videos 同一线路可用。板块菜单不能因此整页打不开：
+            // 最近上新备用 sort=new，精选推荐备用 sort=hot，均可分页。
+            match state
+                .get(&format!(
+                    "/api/videos?page={page}&size={size}&sort={fallback_sort}"
+                ))
+                .await
+            {
+                Ok(data) => Ok(normalize_video_fallback(data)),
+                Err(_) => Err(primary_err),
+            }
+        }
+    }
+}
+
 /// 首页板块 · 最近上新（站点同名接口，按发布时间倒序、可分页）
 #[tauri::command]
 pub async fn api_home_latest(
@@ -403,10 +463,14 @@ pub async fn api_home_latest(
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    let data = state
-        .get(&format!("/api/home/latest?page={page}&size={size}"))
-        .await?;
-    Ok(normalize_home_page(data, page, size))
+    home_section_with_fallback(
+        &state,
+        &format!("/api/home/latest?page={page}&size={size}"),
+        "new",
+        page,
+        size,
+    )
+    .await
 }
 
 /// 首页板块 · 精选推荐（站点同名接口，站方推荐列表、可分页）
@@ -416,10 +480,14 @@ pub async fn api_home_recommends(
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    let data = state
-        .get(&format!("/api/home/recommends?page={page}&size={size}"))
-        .await?;
-    Ok(normalize_home_page(data, page, size))
+    home_section_with_fallback(
+        &state,
+        &format!("/api/home/recommends?page={page}&size={size}"),
+        "hot",
+        page,
+        size,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -642,8 +710,23 @@ pub async fn api_post_comments(
 }
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
-    use serde_json::Value;
+    use super::{is_newer, normalize_video_fallback};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn video_fallback_restores_original_badge() {
+        let data = normalize_video_fallback(json!({
+            "items": [
+                {"id": 1, "is_original": 1, "episode_count": 12},
+                {"id": 2, "is_original": 0, "badge": "", "desc": "简介"}
+            ],
+            "pagination": {"page": 1, "size": 20, "total": 2, "pages": 1}
+        }));
+        assert_eq!(data["items"][0]["badge"], "黄果原创");
+        assert_eq!(data["items"][0]["total_episodes"], 12);
+        assert_eq!(data["items"][1]["badge"], "");
+        assert_eq!(data["items"][1]["description"], "简介");
+    }
 
     #[test]
     fn frontend_cannot_bypass_url_policy_with_opener_commands() {
