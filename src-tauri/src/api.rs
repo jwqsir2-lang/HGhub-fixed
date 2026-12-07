@@ -38,6 +38,13 @@ impl Api {
         let token = self.session.token(&origin);
         edge(&origin, "POST", path, Some(body), token.as_deref()).await
     }
+
+    /// 完全不带 token 的 POST：登录态过期时播放接口会回 401，
+    /// 而同一接口游客可达，故播放失败后用它兜底重试。
+    async fn post_anonymous(&self, path: &str, body: Value) -> Result<Value, String> {
+        let origin = base();
+        edge(&origin, "POST", path, Some(body), None).await
+    }
 }
 
 /// 从播放回包里取第一条可播地址。
@@ -364,8 +371,9 @@ pub async fn api_category(
 /// 另需补全封面：home 接口的 cover 是相对路径（`/upload_01/...`），而
 /// feed/分类接口返回的是图片 CDN 绝对地址；相对路径经前端本地协议取图
 /// 必然失败（v1.2.6/1.2.7 板块图片全灭即此因）。在此补成绝对地址——
-/// 域名与其它接口一致（pic.qnlycc.cn，站点首页自身亦如此拼），
-/// 该 CDN 不带签名参数也可访问（2026-11-27 实测 200）。
+/// 域名与其它接口一致（pic.adjykj.com，/api/videos 返回的签名封面即此域名），
+/// 该 CDN 不带签名参数也可访问（2026-12-08 实测 200 且 AES 解密后为正常图片；
+/// 旧域名 pic.qnlycc.cn 已断连，板块封面全黑即此因）。
 fn normalize_home_page(mut data: Value, page: u32, size: u32) -> Value {
     let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
     let pages = if size > 0 {
@@ -379,7 +387,7 @@ fn normalize_home_page(mut data: Value, page: u32, size: u32) -> Value {
             json!({ "page": page, "size": size, "total": total, "pages": pages }),
         );
     }
-    const IMG_CDN: &str = "https://pic.qnlycc.cn";
+    const IMG_CDN: &str = "https://pic.adjykj.com";
     if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
         for item in items.iter_mut() {
             if let Some(cover) = item.get_mut("cover") {
@@ -547,9 +555,11 @@ pub async fn api_post(state: State<'_, Api>, id: i64) -> Result<Value, String> {
 /// 吃瓜帖子播放地址：`POST /api/posts/{id}/playback` → `videos[0].url`。
 #[tauri::command]
 pub async fn api_post_play(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    let play = state
-        .post_guest(&format!("/api/posts/{id}/playback"), json!({}))
-        .await?;
+    let path = format!("/api/posts/{id}/playback");
+    let play = match state.post_guest(&path, json!({})).await {
+        Ok(v) if pick_stream(&v).is_some() => v,
+        _ => state.post_anonymous(&path, json!({})).await?,
+    };
     let url = pick_stream(&play).ok_or_else(|| "暂无播放地址".to_string())?;
     remember_cdn(&play);
     Ok(json!({
@@ -577,15 +587,21 @@ pub async fn api_video(state: State<'_, Api>, id: i64) -> Result<Value, String> 
 /// 回包 `streams.main` 就是签好名的 m3u8。老接口留作兜底。
 #[tauri::command]
 pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
-    let modern = state
-        .post_guest(
-            &format!("/api/videos/{id}/episodes/{ep}/playback"),
-            json!({}),
-        )
-        .await;
-    if let Ok(data) = modern {
-        if let Some(url) = pick_stream(&data) {
-            remember_cdn(&data);
+    let path = format!("/api/videos/{id}/episodes/{ep}/playback");
+    // 播放 POST 在网络层不自动重试，且登录态过期会让游客可达的接口回 401；
+    // 故依次试：带 token → 不带 token → 带 token。失败时网络层会翻转
+    // 代理/直连模式，后一次尝试自动换一条路。旧 GET 接口只回空 video_url，
+    // 不能再拿它兜底把真实错误盖成「暂无播放地址」。
+    let mut modern = state.post_guest(&path, json!({})).await;
+    if modern.as_ref().ok().and_then(pick_stream).is_none() {
+        modern = state.post_anonymous(&path, json!({})).await;
+    }
+    if modern.as_ref().ok().and_then(pick_stream).is_none() {
+        modern = state.post_guest(&path, json!({})).await;
+    }
+    if let Ok(data) = &modern {
+        if let Some(url) = pick_stream(data) {
+            remember_cdn(data);
             let text = |k: &str| {
                 data.get(k)
                     .and_then(Value::as_str)
@@ -606,9 +622,10 @@ pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, 
             }));
         }
     }
-    state
-        .get(&format!("/api/videos/{id}/play?ep={ep}&page_texts=0"))
-        .await
+    match modern {
+        Err(e) => Err(e),
+        Ok(_) => Err("暂无播放地址".to_string()),
+    }
 }
 
 /* ───────────────────────── 评论 / 互动 ───────────────────────── */

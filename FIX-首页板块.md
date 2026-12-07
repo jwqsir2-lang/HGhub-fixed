@@ -88,3 +88,21 @@ incomplete read），成功率明显低于普通列表；`/api/videos?sort=new` 
 `sort=new`、精选推荐备用 `sort=hot`；黄果原创继续扫最近上新并按角标
 过滤，备用列表用 `is_original` 补回 `badge="黄果原创"`。主接口恢复时
 仍优先用站方板块数据，备用只在主接口失败时接管，避免菜单整页打不开。
+
+## v1.3.0 修复（2026-12-08，站长真机反馈封面全黑、点开暂无播放地址）
+
+站长截图：最近上新列表能出 20 部但封面全黑；点开《时停手表》报
+「暂无播放地址」。实测定位：
+
+1. **封面 CDN 域名已换**：v1.2.8 补的 `pic.qnlycc.cn` 现在直接断连
+   （remote closed）；`/api/videos` 返回的签名封面域名已是
+   `pic.adjykj.com`，同路径不带签名也可取（200，AES 解密后为正常
+   PNG/JPEG，抽查 5 张全对）。修复：`normalize_home_page` 的
+   IMG_CDN 改为 `https://pic.adjykj.com`。
+2. **播放地址被旧接口盖错**：`POST /api/videos/{id}/episodes/{ep}/playback`
+   游客实测正常（《时停手表》id=7628 返回 streams.main）；但 app 带过期
+   token 时该接口可回 401，且播放 POST 在网络层不自动重试，失败后又去
+   问只回空 `video_url` 的旧 GET 接口，于是真实错误被盖成「暂无播放地址」。
+   修复：依次试带 token → 不带 token → 带 token（失败时网络层翻转
+   代理/直连模式，后一次自动换路）；三试皆败时回真实错误，不再问旧接口。
+   吃瓜帖子播放同理加不带 token 兜底。
