@@ -371,9 +371,9 @@ pub async fn api_category(
 /// 另需补全封面：home 接口的 cover 是相对路径（`/upload_01/...`），而
 /// feed/分类接口返回的是图片 CDN 绝对地址；相对路径经前端本地协议取图
 /// 必然失败（v1.2.6/1.2.7 板块图片全灭即此因）。在此补成绝对地址——
-/// 域名与其它接口一致（pic.adjykj.com，/api/videos 返回的签名封面即此域名），
-/// 该 CDN 不带签名参数也可访问（2026-12-08 实测 200 且 AES 解密后为正常图片；
-/// 旧域名 pic.qnlycc.cn 已断连，板块封面全黑即此因）。
+/// 域名与其它接口一致（pic.gwvoos.com，/api/videos 返回的签名封面即此域名），
+/// 该 CDN 不带签名参数也可访问（2026-12-09 实测 200；
+/// 旧域名 pic.qnlycc.cn、pic.adjykj.com 均已断连，板块封面全黑即此因）。
 fn normalize_home_page(mut data: Value, page: u32, size: u32) -> Value {
     let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
     let pages = if size > 0 {
@@ -387,7 +387,7 @@ fn normalize_home_page(mut data: Value, page: u32, size: u32) -> Value {
             json!({ "page": page, "size": size, "total": total, "pages": pages }),
         );
     }
-    const IMG_CDN: &str = "https://pic.adjykj.com";
+    const IMG_CDN: &str = "https://pic.gwvoos.com";
     if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
         for item in items.iter_mut() {
             if let Some(cover) = item.get_mut("cover") {
