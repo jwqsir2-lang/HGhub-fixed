@@ -106,3 +106,13 @@ incomplete read），成功率明显低于普通列表；`/api/videos?sort=new` 
    修复：依次试带 token → 不带 token → 带 token（失败时网络层翻转
    代理/直连模式，后一次自动换路）；三试皆败时回真实错误，不再问旧接口。
    吃瓜帖子播放同理加不带 token 兜底。
+
+## v1.3.1 修复（2026-12-09，封面 CDN 第三次换域名）
+
+今早实测：v1.3.0 刚换上的 `pic.adjykj.com` 已断连（空回复），
+`/api/videos` 返回的签名封面域名已变为 `pic.gwvoos.com`，同路径
+不带签名可取图（200，解密为正常 JPEG）；三个板块/列表接口本身正常。
+板块封面写死域名已是第三次失效，故 v1.3.1 不只换域名：
+`normalize_home_page` 主域名改 gwvoos，`media::load_image` 在原地址
+失败时按同一路径依次换已知域名（gwvoos / adjykj / qnlycc）重试，
+下次站点再轮换到已知域名时封面可自愈。

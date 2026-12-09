@@ -96,23 +96,60 @@ fn image_kind(buf: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// 站点封面 CDN 已轮换三次（qnlycc → adjykj → gwvoos），旧域名直接断连。
+/// 写死单一域名必然再黑图：原地址失败时，同一路径依次换已知域名重试
+/// （备用域名不带签名参数，实测可取图）。
+fn image_candidates(url: &str) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if let Ok(parsed) = url::Url::parse(url) {
+        if parsed.path().starts_with("/upload_01/") {
+            for host in ["pic.gwvoos.com", "pic.adjykj.com", "pic.qnlycc.cn"] {
+                let candidate = format!("https://{host}{}", parsed.path());
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 取封面：命中缓存直接返回，否则下载并按需解密。
 pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
     if let Some(hit) = IMG_CACHE.lock().unwrap().get(url).cloned() {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
-    let (_, bytes) = fetch_bytes(url).await?;
-    let plain = if image_kind(&bytes).is_some() {
-        bytes
-    } else {
-        let dec = aes_cbc_decrypt(&bytes).ok_or_else(|| "封面解密失败".to_string())?;
-        strip_padding(dec)
-    };
-    let kind = image_kind(&plain).unwrap_or("image/jpeg").to_string();
-    let arc = Arc::new(plain);
-    cache_put(&IMG_CACHE, url.to_string(), arc.clone(), IMG_CACHE_MAX);
-    Ok((kind, arc))
+    let mut last_err = String::from("封面加载失败");
+    for candidate in image_candidates(url) {
+        let bytes = match fetch_bytes(&candidate).await {
+            Ok((_, bytes)) => bytes,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let plain = if image_kind(&bytes).is_some() {
+            bytes
+        } else {
+            match aes_cbc_decrypt(&bytes) {
+                Some(dec) => strip_padding(dec),
+                None => {
+                    last_err = "封面解密失败".to_string();
+                    continue;
+                }
+            }
+        };
+        if image_kind(&plain).is_none() {
+            last_err = "封面不是图片".to_string();
+            continue;
+        }
+        let kind = image_kind(&plain).unwrap_or("image/jpeg").to_string();
+        let arc = Arc::new(plain);
+        cache_put(&IMG_CACHE, url.to_string(), arc.clone(), IMG_CACHE_MAX);
+        return Ok((kind, arc));
+    }
+    Err(last_err)
 }
 
 /* ───────────────────────── HLS ───────────────────────── */
@@ -366,6 +403,17 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_candidates_rotate_known_cover_cdns() {
+        let got = image_candidates(
+            "https://pic.adjykj.com/upload_01/a/b.jpeg?auth_key=old",
+        );
+        assert_eq!(got[0], "https://pic.adjykj.com/upload_01/a/b.jpeg?auth_key=old");
+        assert!(got.contains(&"https://pic.gwvoos.com/upload_01/a/b.jpeg".to_string()));
+        assert!(got.contains(&"https://pic.qnlycc.cn/upload_01/a/b.jpeg".to_string()));
+        assert_eq!(image_candidates("https://example.com/x.jpg").len(), 1);
+    }
 
     #[test]
     fn dateranges_keep_timing_and_scte_metadata_but_drop_external_resources() {
