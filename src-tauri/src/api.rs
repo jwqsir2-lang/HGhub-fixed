@@ -17,10 +17,71 @@ impl Api {
         }
     }
 
-    async fn get(&self, path: &str) -> Result<Value, String> {
+    /// 当前线路连不上（DNS 解析失败 / 连接错误，如 2026-12-11 主域名
+    /// huangguoai.com 在用户网络下 DNS 无记录）时，自动从地址发布页
+    /// 抓镜像线路逐条重试同一请求；成功后把线路切过去并落盘，
+    /// 后续请求直接走新线路。镜像只供游客：不带 token（固定线路除外）。
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        with_token: bool,
+    ) -> Result<Value, String> {
         let origin = base();
-        let token = self.session.token(&origin);
-        edge(&origin, "GET", path, None, token.as_deref()).await
+        let token = if with_token {
+            self.session.token(&origin)
+        } else {
+            None
+        };
+        let first = edge(&origin, method, path, body.clone(), token.as_deref()).await;
+        let err = match first {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        let connect_dead = err.contains("dns error")
+            || err.contains("client error (Connect")
+            || err.contains("error sending request");
+        if !connect_dead {
+            return Err(err);
+        }
+        let Ok(mirrors) = crate::lines::mirrors().await else {
+            return Err(err);
+        };
+        let mut tried = 0;
+        if let Some(items) = mirrors.get("items").and_then(Value::as_array) {
+            for item in items {
+                if tried >= 6 {
+                    break;
+                }
+                let Some(candidate) = item.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let candidate = candidate.trim_end_matches('/');
+                if candidate == origin {
+                    continue;
+                }
+                tried += 1;
+                let cand_token = if crate::net::trusted_auth_origin(candidate) {
+                    token.as_deref()
+                } else {
+                    None
+                };
+                if let Ok(v) = edge(candidate, method, path, body.clone(), cand_token).await {
+                    if let Ok(next) = crate::net::set_base(candidate) {
+                        if next != origin {
+                            self.session.clear();
+                        }
+                    }
+                    return Ok(v);
+                }
+            }
+        }
+        Err(err)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, String> {
+        self.request("GET", path, None, true).await
     }
 
     async fn authed(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -34,16 +95,13 @@ impl Api {
 
     /// 游客也能发起的 POST（播放地址接口就是这一类）：有 token 就带上，没有也放行。
     async fn post_guest(&self, path: &str, body: Value) -> Result<Value, String> {
-        let origin = base();
-        let token = self.session.token(&origin);
-        edge(&origin, "POST", path, Some(body), token.as_deref()).await
+        self.request("POST", path, Some(body), true).await
     }
 
     /// 完全不带 token 的 POST：登录态过期时播放接口会回 401，
     /// 而同一接口游客可达，故播放失败后用它兜底重试。
     async fn post_anonymous(&self, path: &str, body: Value) -> Result<Value, String> {
-        let origin = base();
-        edge(&origin, "POST", path, Some(body), None).await
+        self.request("POST", path, Some(body), false).await
     }
 }
 

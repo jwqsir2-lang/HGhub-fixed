@@ -41,6 +41,14 @@ pub async fn mirrors() -> Result<Value, String> {
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // 高速线路（CloudFront）排最前：主域名 DNS 挂掉时自动切换优先试它。
+    for url in js_array(&js, "var highSpeedUrls") {
+        let url = url.trim_end_matches('/').to_string();
+        if url.starts_with("https://") && seen.insert(url.clone()) {
+            let host = url.trim_start_matches("https://").to_string();
+            items.push(json!({ "url": url, "host": host }));
+        }
+    }
     'outer: for domain in domains {
         let domain = domain.trim_end_matches('/').to_string();
         if domain.is_empty() {
